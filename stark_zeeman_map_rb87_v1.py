@@ -6,20 +6,14 @@ Pipeline en deux temps :
 
   Étape A (peu coûteuse, faite pour TOUS les états propres) :
     - construction de la base et diagonalisation dans les champs E,B
-      alignés selon z (m_j est alors conservé) ;
-    - extraction, pour chaque état propre, de m_j (exactement conservé)
-      et du n dominant (ket canonique de poids maximal).
+    - extraction, pour chaque état propre, du n dominant (ket canonique de poids maximal).
 
   Étape B (plus coûteuse, faite UNIQUEMENT pour un n0 choisi) :
     - pour les états dont le n dominant vaut n0 : extraction du (m_l, m_s)
       dominant par projection sur la base découplée |l,m_l> x |1/2,m_s>
       via les coefficients de Clebsch-Gordan (forme fermée pour l (x) 1/2) ;
-    - regroupement par (m_j, m_l), tri par énergie croissante, puis
-      attribution du label mu de -(n0-|m_l|-1) à (n0-|m_l|-1) par pas de 2
-      ("nombre quantique parabolique") ;
-    - tracé de l'énergie en fonction de m_l (marker='_'), annoté "mu=...".
-
-Dépendances : pip install pairinteraction numpy pandas matplotlib
+    - regroupement par (m_l, m_s), tri par énergie croissante, puis
+      attribution du label mu de -(n0-|m_l|-1) à (n0-|m_l|-1) par pas de 2 ("nombre quantique parabolique")
 """
 
 from __future__ import annotations
@@ -28,6 +22,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 import numpy as np
+import scipy.sparse as sp
 import pandas as pd
 import matplotlib.pyplot as plt
 
@@ -35,36 +30,12 @@ import pairinteraction.real as pi
 import os
 import pickle
 
-# =====================================================================
-# 1) PARAMETRES UTILISATEUR — à adapter
-# =====================================================================
+from dipole_interaction import selected_dipoles, pair_hamiltonian, evolve, resonance_table
 
 SPECIES = "Rb"          # Rb87 (SQDT, structure hyperfine négligée)
-
-N0 = 30                  # n principal que l'on veut étudier (étape B)
-DELTA_N = 2              # bornes en n de la base construite (étape A)
-N_MIN = N0 - DELTA_N               
-N_MAX = N0 + DELTA_N     # -> doit englober N0 avec assez de marge pour
-                         #    capturer le mélange induit par le champ E
-L_MAX = N0 - 1           # l max pris en compte. Pour retrouver le manifold
-                         # hydrogénoïde complet à n0, il faut l jusqu'à n0-1.
-                         # NB : augmente vite la taille de la base -> le
-                         # réduire si le calcul est trop long.
-
 ENERGY_UNIT = "GHz"      # unité utilisée pour les énergies (GHz, 1/cm, ...)
-# État de référence |n, l=n-1, j=l+1/2, m_j=j>
-l0 = N0 - 1
-j0 = l0 + 0.5
-ket_ref = pi.KetAtom("Rb", n=N0, l=l0, j=j0, m=j0)
-E_ref = ket_ref.get_energy(unit=ENERGY_UNIT)
-
-print(f"E_ref = |{N0}, {l0}, {j0}, {j0}> = {E_ref:.8f} {ENERGY_UNIT}")
-
-angle_B_field_deg = 54.7
-norm_B = 14.0                    # Gauss
-E_field = [0.0, 0.0, 2.06]       # V/cm
-B_field = [norm_B*np.sin(np.deg2rad(angle_B_field_deg)), 0.0, norm_B*np.cos(np.deg2rad(angle_B_field_deg))]       # gauss
 DIAMAGNETISM = True      # inclure le terme diamagnétique (recommandé à n0 élevé)
+
 
 
 def build_result_filename(
@@ -90,7 +61,10 @@ def build_diagonalized_system(
     species: str,
     n_min: int,
     n_max: int,
+    l_min: int,
     l_max: int,
+    mj_min: int,
+    mj_max: int,
     e_field_vec,
     b_field_vec,
     diamagnetism: bool,
@@ -104,7 +78,8 @@ def build_diagonalized_system(
     basis = pi.BasisAtom(
         species,
         n=(n_min, n_max),
-        l=(0, l_max),
+        l=(l_min, l_max),
+        m=(mj_min, mj_max)
     )
     print(f"Taille de la base : {basis.number_of_kets} kets")
 
@@ -154,11 +129,91 @@ class EigenstateData:
     j_arr: np.ndarray             # (n_kets,) j de chaque ket canonique
     m_arr: np.ndarray             # (n_kets,) m_j de chaque ket canonique
 
+def compare_with(E_sel_to_compare, other_l_min, other_mj_min, selection_ml_min):
+    infosbounds = f"New diagonalisation with N0 = {N0} +/- {DELTA_N}, L_MIN = N0 - {N0 - other_l_min} , MJ_MIN = {other_mj_min + 1/2} - 1/2"
+    print(f"\nDiagonalisation with {infosbounds}")
+    system, basis = build_diagonalized_system(
+        SPECIES, N_MIN, N_MAX, other_l_min, L_MAX, other_mj_min, MJ_MAX,
+        e_field_vec=E_field, b_field_vec=B_field, diamagnetism=DIAMAGNETISM,
+    )
+
+    print("\nPrepare eigenstates ...")
+    data = prepare_eigenstate_data(system, basis, ENERGY_UNIT)
+
+    print("\n --- Étape A : n dominant pour TOUS les états propres ---")
+    df_n = classify_n_dominant(data)
+    print("Valeurs de n dominant trouvées :", sorted(df_n["n_dom"].unique()))
+
+    print(f"\n --- Étape B : (m_l, m_s) dominants + label mu, UNIQUEMENT pour N0 = {N0} ---")
+    df_labeled = classify_ml_ms_and_mu(data, df_n, N0)
+    print(f"\n{len(df_labeled)} état(s) avec n dominant = {N0}, labellisés en mu")
+    
+    df_labeled_selection = select_manifold(df_labeled, selection_ml_min)
+    E_sel_Lmin_new  = df_labeled_selection["energy"].to_numpy()
+
+    print(np.max(np.abs(E_sel_to_compare - E_sel_Lmin_new)) * 1e3, "MHz")
+
+
+# ---------- CG vectorisé (même convention que cg_l_half) ----------
+def cg_l_half_vec(l, j, mj, ms):
+    up = np.isclose(j, l + 0.5)
+    if ms > 0:
+        num = np.where(up, l + mj + 0.5, l - mj + 0.5)
+    else:
+        num = np.where(up, l - mj + 0.5, l + mj + 0.5)
+    val = np.sqrt(np.clip(num / (2 * l + 1), 0.0, None))
+    sign = np.where((~up) & (ms > 0), -1.0, 1.0)
+    return sign * val
+
+
+def _indicator(labels: np.ndarray):
+    """Matrice creuse (n_groupes, n_items) d'indicatrice + valeurs uniques des groupes."""
+    uniq, inv = np.unique(labels, axis=0, return_inverse=True)
+    inv = inv.ravel()
+    G = sp.csr_matrix(
+        (np.ones(len(inv)), (inv, np.arange(len(inv)))),
+        shape=(len(uniq), len(inv)),
+    )
+    return G, uniq
+
+
+def build_decoupled_transform(data):
+    """T[d, i] = <n,l,m_l,m_s | n,l,j,m_j>_i (CG signé), d indexe les kets
+    découplés (n,l,m_l,m_s) triés lexicographiquement. Retourne (T, keys)."""
+    n, l, j, mj = data.n_arr, data.l_arr, data.j_arr, data.m_arr
+    idx = np.arange(len(n))
+    keys, cols, vals = [], [], []
+    for ms in (0.5, -0.5):
+        cg = cg_l_half_vec(l, j, mj, ms)
+        m = cg != 0.0
+        keys.append(np.column_stack([n, l, mj - ms, np.full_like(n, ms)])[m])
+        cols.append(idx[m])
+        vals.append(cg[m])
+    keys = np.vstack(keys)
+    uniq, inv = np.unique(keys, axis=0, return_inverse=True)
+    T = sp.csr_matrix(
+        (np.concatenate(vals), (inv.ravel(), np.concatenate(cols))),
+        shape=(len(uniq), len(n)),
+    )
+    return T, uniq
+
+
+def grouped_weights(C, G, T=None, chunk=500):
+    """Poids par groupe et par état propre : G @ |T @ C|^2 (dense, (n_groupes, n_etats)).
+    Traité par blocs de colonnes pour borner la mémoire."""
+    out = np.empty((G.shape[0], C.shape[1]))
+    for s in range(0, C.shape[1], chunk):
+        blk = C[:, s:s + chunk]
+        if T is not None:
+            blk = T @ blk
+        out[:, s:s + chunk] = (G @ blk.power(2)).toarray()
+    return out
 
 def prepare_eigenstate_data(system: "pi.SystemAtom", basis: "pi.BasisAtom", energy_unit: str) -> EigenstateData:
     eigenbasis = system.get_eigenbasis()
     eigenenergies = np.asarray(system.get_eigenenergies(unit=energy_unit))
-    coeffs = eigenbasis.get_coefficients()   # (n_kets, n_etats)
+    # coeffs = eigenbasis.get_coefficients()   # (n_kets, n_etats) coeffs[i,j] => i-th eigen-ket, j-th coeff sur la base de states (n,l,j,m_j)
+    coeffs = sp.csc_matrix(eigenbasis.get_coefficients())
     kets = basis.kets                   # kets canoniques, base d'origine, même ordre que eigenbasis rows normalement (?)
 
     return EigenstateData(
@@ -171,89 +226,35 @@ def prepare_eigenstate_data(system: "pi.SystemAtom", basis: "pi.BasisAtom", ener
     )
 
 
-# =====================================================================
-# 5) ETAPE A — classement rapide de TOUS les états propres par (m_j, n_dom)
-# =====================================================================
-
 def classify_n_dominant(data: EigenstateData) -> pd.DataFrame:
-    """Pour chaque état propre : m_j (exactement conservé, lu sur le ket
-    canonique dominant) et n dominant (ket canonique de poids maximal).
+    G_n, n_vals = _indicator(data.n_arr)
 
-    NB : n_dom reste pertinent car les manifolds n
-    successifs restent bien séparés en énergie.
-    """
-    n_states = data.coeffs.shape[1]
-    records = []
+    Wn = grouped_weights(data.coeffs, G_n)        # (n_valeurs, n_etats)
 
-    for j_idx in range(n_states):
-        col = np.asarray(data.coeffs[:, j_idx].todense()).ravel()
-        prob = np.abs(col) ** 2
-        if prob.sum() <= 0:
-            continue
+    return pd.DataFrame(dict(
+        state_index=np.arange(Wn.shape[1]),
+        energy=data.energies,
+        n_dom=n_vals[Wn.argmax(axis=0)].astype(int),
+        w_n_dom=Wn.max(axis=0),
+    ))
 
-        i_dom = int(np.argmax(prob)) # take the canonical ket |n,l,j,m_j> that has the max coeff => son n est très probablement le dominant
-        records.append(dict(
-            state_index=j_idx,
-            energy=data.energies[j_idx],
-            mj_dom=data.m_arr[i_dom],
-            w_mj_dom=prob[i_dom],
-            n_dom=int(round(data.n_arr[i_dom])),
-        ))
-
-    return pd.DataFrame.from_records(records)
-
-
-# =====================================================================
-# 6) ETAPE B — pour un n0 choisi uniquement : (m_l, m_s) dominants + mu
-# =====================================================================
-
-def classify_ml_ms_and_mu(data: EigenstateData, df_n: pd.DataFrame, n0: int) -> pd.DataFrame:
-    """Restreint aux états dont n_dom == n0, calcule leur (m_l, m_s)
-    dominant par projection Clebsch-Gordan, puis assigne le label mu."""
-
+def classify_ml_ms_and_mu(data, df_n, n0):
     sub = df_n[df_n["n_dom"] == n0].copy()
     if sub.empty:
-        raise ValueError(
-            f"Aucun état trouvé avec n dominant = {n0}. "
-            "Vérifiez N_MIN/N_MAX/L_MAX, ou que n0 est bien couvert par la base."
-        )
+        raise ValueError(f"Aucun état avec n dominant = {n0}.")
 
-    ml_list, ms_list, overlap_list = [], [], []
-    for _, row in sub.iterrows():
-        j_idx = int(row["state_index"])
+    T, dec_keys = build_decoupled_transform(data)
+    G_lm, lm_vals = _indicator(dec_keys[:, 2:4])     # groupes (m_l, m_s)
 
-        col = np.asarray(data.coeffs[:, j_idx].todense()).ravel()
-        prob = np.abs(col) ** 2
-        total = prob.sum()
+    cols = sub["state_index"].to_numpy(dtype=int)
+    W = grouped_weights(data.coeffs[:, cols], G_lm, T)   # (n_groupes, n_etats_n0)
 
-        # --- projection sur la base découplée |l,m_l> x |1/2,m_s> ---
-        # m_j n'est plus conservé : chaque ket canonique i contributeur a
-        # son propre m_j^(i) = data.m_arr[i]. Pour CE ket, seulement deux
-        # candidats (m_l,m_s) sont possibles : (m_j^(i)-1/2, +1/2) et
-        # (m_j^(i)+1/2, -1/2). On accumule le poids de chaque ket sur ces
-        # deux candidats dans un dictionnaire couvrant TOUS les (m_l,m_s)
-        # rencontrés dans le vecteur propre, puis on garde le maximum.
-        idx_nonzero = np.nonzero(prob > 1e-10)[0]
-        weights = defaultdict(float)
-        for i in idx_nonzero:
-            l_i, j_i, mj_i = data.l_arr[i], data.j_arr[i], data.m_arr[i]
-            weights[(mj_i - 0.5, 0.5)] += prob[i] * cg2_l_half(l_i, j_i, mj_i, +0.5)
-            weights[(mj_i + 0.5, -0.5)] += prob[i] * cg2_l_half(l_i, j_i, mj_i, -0.5)
-
-        (ml_dom, ms_dom), w_dom = max(weights.items(), key=lambda kv: kv[1])
-
-        ml_list.append(ml_dom)
-        ms_list.append(ms_dom)
-        overlap_list.append((w_dom / total) if total > 0 else np.nan)
-
-    sub["ml_dom"] = ml_list
-    sub["ms_dom"] = ms_list
-    sub["overlap_ml_ms"] = overlap_list
+    best = W.argmax(axis=0)
+    sub["ml_dom"] = lm_vals[best, 0]
+    sub["ms_dom"] = lm_vals[best, 1]
+    sub["overlap_ml_ms"] = W.max(axis=0) / W.sum(axis=0)
 
     # --- regroupement par (m_l, m_s) [n0 est fixe ici] et attribution de mu ---
-    # (m_j n'étant plus conservé, on ne peut/doit plus regrouper par m_j :
-    # le regroupement pertinent, celui qui correspond au comptage théorique
-    # n0-|m_l| d'états, est directement (m_l, m_s).)
     groups = []
     for (ml_val, ms_val), group in sub.groupby(["ml_dom", "ms_dom"]):
         group = group.sort_values("energy").reset_index(drop=True)
@@ -265,38 +266,51 @@ def classify_ml_ms_and_mu(data: EigenstateData, df_n: pd.DataFrame, n0: int) -> 
         if k != expected_k:
             print(
                 f"[avertissement] m_l={ml_val:g}, m_s={ms_val:g} : "
-                f"{k} état(s) trouvé(s) au lieu de {expected_k:g} attendu(s) "
-                "(base tronquée en n ou en l ? augmentez N_MIN/N_MAX/L_MAX)."
+                f"{k} état(s) trouvé(s) au lieu de {expected_k:g} attendu(s)."
             )
         mu_vals = mu_theory[:k] if k <= len(mu_theory) else np.append(
-            mu_theory, [np.nan] * (k - len(mu_theory))
+            mu_theory, [np.nan] * (k - len(mu_theory))  # assign mu values and NaN to extra (m_l, m_s)
         )
         group["mu"] = mu_vals
         groups.append(group)
 
     return pd.concat(groups, ignore_index=True)
 
+def select_manifold(df_labeled, ml_min):
+    sel = df_labeled[df_labeled["ml_dom"] >= ml_min].copy()
+    return sel.sort_values("energy").reset_index(drop=True)
 
-# =====================================================================
-# 7) TRACE — états propres d'un n0 donné
-# =====================================================================
+
+def find_state(df_sel, mu, ml, ms):
+    m = (
+        (df_sel["mu"] == mu)
+        & np.isclose(df_sel["ml_dom"], ml)
+        & np.isclose(df_sel["ms_dom"], ms)
+    )
+    idx = np.flatnonzero(m.to_numpy())
+    if len(idx) != 1:
+        raise ValueError(f"{len(idx)} état(s) pour (mu={mu}, m_l={ml}, m_s={ms})")
+    return int(idx[0])
+
+########################
+#           DISPLAY
+########################
 
 def plot_energy_map(df_labeled: pd.DataFrame, n0: int, energy_unit: str, annotate: bool = True):
     fig, ax = plt.subplots(figsize=(11, 7))
 
     sc = ax.scatter(
         df_labeled["ml_dom"], df_labeled["energy"] - E_ref,
-        c=df_labeled["overlap_ml_ms"], cmap="viridis",
+        c=df_labeled["overlap_ml_ms"], cmap="viridis", vmin=0.0, vmax=1.0,
         marker="_", s=260, linewidths=2.8,
     )
     cbar = fig.colorbar(sc, ax=ax)
-    # cbar.set_label(r"weight $m_j$ dom")
     cbar.set_label(r"overlap $m_l$ , $m_s$")
 
     if annotate:
         for _, row in df_labeled.iterrows():
             label = f"$\\mu$={int(row['mu'])}" if not np.isnan(row["mu"]) else "$\\mu$=?"
-            label = f"{label}, $m_s$ dom = {row['ms_dom']}"
+            label = f"{label}\n $m_s$ dom = {row['ms_dom']}"
             ax.annotate(
                 label,
                 (row["ml_dom"], row["energy"] - E_ref),
@@ -316,47 +330,12 @@ def plot_energy_map(df_labeled: pd.DataFrame, n0: int, energy_unit: str, annotat
     ax.set_ylabel(f"Énergie ({energy_unit})")
     ax.set_title(
         f"Diagramme de Stark/Zeeman — Rb87, n₀={n0}\n"
-        f"E={E_field} V/cm, B={B_field} G"
+        f"E={E_field} V/cm, B=[{', '.join(f'{b:.2f}' for b in B_field)}] G"
     )
     ax.grid(alpha=0.3)
     fig.tight_layout()
     plt.show()
 
-# =====================================================================
-# 9) SELECTION D'UN SOUS-ENSEMBLE D'ETATS (mu, m_l, m_s)
-# =====================================================================
-
-def select_states(
-    df_labeled: pd.DataFrame,
-    selection_mu_ml_ms,
-) -> pd.DataFrame:
-    """Ne conserve, dans df_labeled, que les états dont le triplet
-    (mu, m_l dominant, m_s dominant) figure dans selection_mu_ml_ms.
-
-    selection_mu_ml_ms : liste de tuples (mu, m_l, m_s)
-    """
-    mask = np.zeros(len(df_labeled), dtype=bool)
-    for mu_target, ml_target, ms_target in selection_mu_ml_ms:
-        mask |= (
-            (df_labeled["mu"] == mu_target)
-            & np.isclose(df_labeled["ml_dom"], ml_target)
-            & np.isclose(df_labeled["ms_dom"], ms_target)
-        )
-    sub = df_labeled[mask].copy()
-
-    found = set(zip(sub["mu"], sub["ml_dom"], sub["ms_dom"]))
-    for mu_t, ml_t, ms_t in selection_mu_ml_ms:
-        if not any(
-            mu_t == m and np.isclose(ml_t, l) and np.isclose(ms_t, s)
-            for (m, l, s) in found
-        ):
-            print(f"[avertissement] triplet (mu={mu_t}, m_l={ml_t}, m_s={ms_t}) introuvable dans df_labeled.")
-
-    return sub.sort_values("energy").reset_index(drop=True)
-
-# =====================================================================
-# 10) TOMOGRAPHIE — matrice état x ket, |c|^2 au-dessus d'un seuil
-# =====================================================================
 def cg_l_half(l: float, j: float, mj: float, ms: float) -> float:
     """Retourne <l, mj-ms ; 1/2, ms | l, 1/2 ; j, mj> (coefficient signé,
     convention Condon-Shortley), pour le couplage d'un l avec un spin 1/2.
@@ -374,103 +353,20 @@ def cg_l_half(l: float, j: float, mj: float, ms: float) -> float:
     else:
         return 0.0
 
-def build_tomography_matrix_ls(
-    data: EigenstateData,
-    basis: "pi.BasisAtom",
-    df_selection: pd.DataFrame,
-    threshold: float = 1e-3,
-) -> pd.DataFrame:
-    """Comme build_tomography_matrix, mais reprojette chaque état propre sur
-    la base découplée |n, l, s=1/2, m_l, m_s> via les coefficients de
-    Clebsch-Gordan signés (somme cohérente des amplitudes sur j=l±1/2 qui
-    partagent le même m_j = m_l + m_s -> important si le champ E mélange
-    les deux j).
-    """
-    state_indices = df_selection["state_index"].astype(int).to_numpy()
-    n_states = len(state_indices)
 
-    # accumulation d'amplitudes (réelles) par ket découplé (n, l, m_l, m_s)
-    amp_dict: dict[tuple[float, float, float, float], np.ndarray] = defaultdict(
-        lambda: np.zeros(n_states)
-    )
-
-    for col, j_idx in enumerate(state_indices):
-        c = np.asarray(data.coeffs[:, j_idx].todense()).ravel()
-        idx_nonzero = np.nonzero(np.abs(c) > 1e-12)[0]
-        for i in idx_nonzero:
-            n_i, l_i, j_i, mj_i = data.n_arr[i], data.l_arr[i], data.j_arr[i], data.m_arr[i]
-            amp_i = c[i]
-            for ms_val in (0.5, -0.5):
-                cg = cg_l_half(l_i, j_i, mj_i, ms_val)
-                if cg == 0.0:
-                    continue
-                ml_val = mj_i - ms_val
-                amp_dict[(n_i, l_i, ml_val, ms_val)][col] += amp_i * cg
-
-    keys = list(amp_dict.keys())
-    prob_matrix = np.array([np.abs(amp_dict[k]) ** 2 for k in keys])  # (n_kets_ls, n_etats)
-
-    keep = np.nonzero(prob_matrix.max(axis=1) > threshold)[0]
+def build_tomography_matrix_ls(data, basis, df_selection, threshold=1e-3):
+    T, keys = build_decoupled_transform(data)
+    cols = df_selection["state_index"].astype(int).to_numpy()
+    prob = (T @ data.coeffs[:, cols]).power(2).toarray()
+    keep = np.nonzero(prob.max(axis=1) > threshold)[0]
     if len(keep) == 0:
-        raise ValueError(f"Aucun ket |n,l,1/2,m_l,m_s> ne dépasse threshold={threshold}.")
-
-    keys_keep = [keys[i] for i in keep]
-    order = sorted(range(len(keys_keep)), key=lambda k: keys_keep[k])
-    keys_keep = [keys_keep[i] for i in order]
-    prob_keep = prob_matrix[keep][order]
-
-    row_labels = [f"|{n:g},{l:g},1/2,{ml:g},{ms:g}>" for (n, l, ml, ms) in keys_keep]
+        raise ValueError(f"Aucun ket ne dépasse threshold={threshold}.")
+    row_labels = [f"|{n:g},{l:g},1/2,\n{ml:g},{ms:g}>" for n, l, ml, ms in keys[keep]]
     col_labels = [
-        f"n={int(row.n_dom)},$\\mu$={row.mu:g},"
-        f"$m_l$={row.ml_dom:g},$m_s$={row.ms_dom:g}"
-        for _, row in df_selection.iterrows()
+        f"n={int(r.n_dom)},$\\mu$={r.mu:g}\n$m_l$={r.ml_dom:g},$m_s$={r.ms_dom:g}"
+        for _, r in df_selection.iterrows()
     ]
-
-    return pd.DataFrame(prob_keep, index=row_labels, columns=col_labels)
-
-def build_tomography_matrix(
-    data: EigenstateData,
-    basis: "pi.BasisAtom",
-    df_selection: pd.DataFrame,
-    threshold: float = 1e-3,
-) -> pd.DataFrame:
-    """Construit une matrice |c|^2, colonnes = états sélectionnés
-    (labellisés n,mu,m_l,m_s), lignes = kets canoniques |n,l,j,m_j>
-    retenus par au moins un état de la sélection (poids > threshold).
-
-    Renvoie un DataFrame indexé par les labels de ket, trié par
-    (n, l, j, m_j) ; colonnes triées dans l'ordre de df_selection.
-    """
-    kets = basis.kets
-    n_kets = len(kets)
-
-    # --- matrice brute |c|^2 : (n_kets, n_etats_selectionnes) ---
-    state_indices = df_selection["state_index"].astype(int).to_numpy()
-    prob_matrix = np.zeros((n_kets, len(state_indices)))
-    for col, j_idx in enumerate(state_indices):
-        c = np.asarray(data.coeffs[:, j_idx].todense()).ravel()
-        prob_matrix[:, col] = np.abs(c) ** 2
-
-    # --- lignes retenues : au moins un état dépasse le seuil sur ce ket ---
-    keep_rows = np.nonzero(prob_matrix.max(axis=1) > threshold)[0]
-    if len(keep_rows) == 0:
-        raise ValueError(f"Aucun ket ne dépasse threshold={threshold} pour cette sélection.")
-
-    # tri des lignes par (n, l, j, m_j)
-    row_keys = [(kets[i].n, kets[i].l, kets[i].j, kets[i].m) for i in keep_rows]
-    order = sorted(range(len(keep_rows)), key=lambda k: row_keys[k])
-    keep_rows = keep_rows[order]
-
-    row_labels = [f"|{kets[i].n:g},{kets[i].l:g},{kets[i].j:g},{kets[i].m:g}>" for i in keep_rows]
-    col_labels = [
-        f"n={int(row.n_dom)},$\\mu$={row.mu:g},"
-        f"$m_l$={row.ml_dom:g},$m_s$={row.ms_dom:g}"
-        for _, row in df_selection.iterrows()
-    ]
-
-    matrix = prob_matrix[np.ix_(keep_rows, np.arange(len(state_indices)))]
-    return pd.DataFrame(matrix, index=row_labels, columns=col_labels)
-
+    return pd.DataFrame(prob[keep], index=row_labels, columns=col_labels)
 
 def plot_tomography_matrix(
     matrix_df: pd.DataFrame,
@@ -509,36 +405,120 @@ def plot_tomography_matrix(
 # =====================================================================
 
 if __name__ == "__main__":
-    # --- diagonalisation (une seule fois pour toute la fenêtre [N_MIN, N_MAX]) ---
+    N0 = 53                  # n principal que l'on veut étudier (étape B)
+    DELTA_N = 1              # bornes en n de la base construite (étape A)
+    N_MIN = N0 - DELTA_N               
+    N_MAX = N0 + DELTA_N     # -> doit englober N0 avec assez de marge pour
+                             #    capturer le STark quadratique
+    L_MAX = N_MAX - 1
+    L_MIN = N0 - 10
+    MJ_MIN = L_MIN - 1/2
+    MJ_MAX = L_MAX + 1/2
+                            
+
+    # État de référence |n, l=n-1, j=l+1/2, m_j=j>
+    l0 = N0 - 1
+    j0 = l0 + 0.5
+    ket_ref = pi.KetAtom("Rb", n=N0, l=l0, j=j0, m=j0)
+    E_ref = ket_ref.get_energy(unit=ENERGY_UNIT)
+
+    print(f"E_ref = |{N0}, {l0}, {j0}, {j0}> = {E_ref:.8f} {ENERGY_UNIT}")
+
+    angle_B_field_deg = 54.7
+    # angle_B_field_deg = 0.0
+    norm_B = 14.0                    # Gauss
+    B_z = norm_B*np.cos(np.deg2rad(angle_B_field_deg))
+    B_x = norm_B*np.sin(np.deg2rad(angle_B_field_deg))
+    E_field = [0.0, 0.0, 2.06]       # V/cm
+    B_field = [B_x, 0.0, B_z]       # gauss
+
+    # --- diagonalisation ---
+    infosbounds = f"N0 = {N0} +/- {DELTA_N}, L_MIN = N0 - {N0 - L_MIN} , MJ_MIN = {MJ_MIN + 1/2} - 1/2"
+    print(f"\nDiagonalisation with {infosbounds}")
     system, basis = build_diagonalized_system(
-        SPECIES, N_MIN, N_MAX, L_MAX,
+        SPECIES, N_MIN, N_MAX, L_MIN, L_MAX, MJ_MIN, MJ_MAX,
         e_field_vec=E_field, b_field_vec=B_field, diamagnetism=DIAMAGNETISM,
     )
+
     print("\nPrepare eigenstates ...")
     data = prepare_eigenstate_data(system, basis, ENERGY_UNIT)
 
-    print("\nClassify ...")
-    # --- Étape A : n dominant pour TOUS les états propres ---
+    print("\n --- Étape A : n dominant pour TOUS les états propres ---")
     df_n = classify_n_dominant(data)
-    print("\nValeurs de m_j trouvées :", sorted(df_n["mj_dom"].unique()))
     print("Valeurs de n dominant trouvées :", sorted(df_n["n_dom"].unique()))
 
-    # --- Étape B : (m_l, m_s) dominants + label mu, UNIQUEMENT pour N0 ---
+    print(f"\n --- Étape B : (m_l, m_s) dominants + label mu, UNIQUEMENT pour N0 = {N0} ---")
     df_labeled = classify_ml_ms_and_mu(data, df_n, N0)
     print(f"\n{len(df_labeled)} état(s) avec n dominant = {N0}, labellisés en mu")
-    print(df_labeled[["state_index", "energy", "mj_dom", "ml_dom", "ms_dom", "mu", "overlap_ml_ms"]])
 
+    # tip triangle, m_s = +1/2
+    # selection_mu_ml_ms = [(0, N0 - 1, 0.5), \
+    #                       (1, N0 - 2, 0.5), (-1, N0 - 2, 0.5),\
+    #                         (2, N0 - 3, 0.5), (0, N0 - 3, 0.5), (-2, N0 - 3, 0.5)]
+    
+    # tip triangle, all m_s
     selection_mu_ml_ms = [(0, N0 - 1, 0.5), (0, N0 - 1, -0.5), \
                           (1, N0 - 2, 0.5), (1, N0 - 2, -0.5), (-1, N0 - 2, 0.5), (-1, N0 - 2, -0.5),\
                             (2, N0 - 3, 0.5), (2, N0 - 3, -0.5), (0, N0 - 3, 0.5), (0, N0 - 3, -0.5),(-2, N0 - 3, 0.5), (-2, N0 - 3, -0.5)]
-    df_labeled_selection = select_states(df_labeled, selection_mu_ml_ms)
-    print(f"\n{len(df_labeled_selection)} état(s) sélectionné(s) pour la tomographie")
+    
+    # lowest ladder, both m_s
+    # selection_mu_ml_ms = [(0, N0 - 1, 0.5), (0, N0 - 1, -0.5), \
+    #                           (-1, N0 - 2, 0.5), (-1, N0 - 2, -0.5),\
+    #                             (-2, N0 - 3, 0.5), (-2, N0 - 3, -0.5)]
+    ML_MIN_SEL = N0-5
+    df_labeled_selection = select_manifold(df_labeled, ml_min=ML_MIN_SEL)
 
-    plot_energy_map(df_labeled_selection, N0, ENERGY_UNIT, annotate=True)
+    # après chaque calcul, stocker pour la sélection (mu, m_l, m_s) :
+    # E_sel_Lmin6  = df_labeled_selection["energy"].to_numpy()
+    # compare_with(E_sel_Lmin6, N0-25, N0-25-1/2)
 
-    THRESHOLD_TOMOGRAPHY = 1e-3
-    # tomo_matrix = build_tomography_matrix(data, basis, df_labeled_selection, threshold=THRESHOLD_TOMOGRAPHY)
-    # plot_tomography_matrix(tomo_matrix)
+    # print(f"\n{len(df_labeled_selection)} état(s) sélectionné(s) pour la tomographie")
+    # plot_energy_map(df_labeled_selection, N0, ENERGY_UNIT, annotate=True)
+    # THRESHOLD_TOMOGRAPHY = 5e-2
+    # df_labeled_selection = df_labeled_selection.sort_values(["ml_dom", "mu", "ms_dom"]).reset_index(drop=True)
+    # tomo_matrix_ls = build_tomography_matrix_ls(data, basis, df_labeled_selection, threshold=THRESHOLD_TOMOGRAPHY)
+    # plot_tomography_matrix(tomo_matrix_ls)
 
-    tomo_matrix_ls = build_tomography_matrix_ls(data, basis, df_labeled_selection, threshold=THRESHOLD_TOMOGRAPHY)
-    plot_tomography_matrix(tomo_matrix_ls)
+    ################################################
+    #              INTERACTION
+    ################################################
+    R_UM, THETA_DEG = 15.0, 0.0          # distance et angle (axe interatomique / z)
+    T_MAX_NS, N_T = 40000.0, 40000
+
+    k = len(df_labeled_selection)
+    print(f"{k} états sélectionnés ML_MIN >= N0 - {N0 - ML_MIN_SEL} -> dimension de paire {k*k}")
+
+    labels = [f"mu={int(r.mu)}, m_l={r.ml_dom:g}, m_s={r.ms_dom:+g}" for _, r in df_labeled_selection.iterrows()]
+
+    dips = selected_dipoles(data, basis, df_labeled_selection)
+    for name, d in zip("xyz", dips):
+        assert np.allclose(d, d.conj().T, atol=1e-8), f"d_{name} non hermitien : vérifier la convention de q"
+
+    H = pair_hamiltonian(df_labeled_selection, dips, R_UM, THETA_DEG)
+    assert np.allclose(H, H.conj().T, atol=1e-8)
+
+    # état initial |a,a>, a = (mu=-1, m_l=N0-2, m_s=+1/2)
+    ia = find_state(df_labeled_selection, mu=-1, ml=N0 - 2, ms=0.5)
+    psi0 = np.zeros(k * k, dtype=complex)
+    psi0[ia * k + ia] = 1.0
+
+    print(resonance_table(df_labeled_selection, H, ia, labels))
+
+    times = np.linspace(0, T_MAX_NS, N_T)
+    psi_t = evolve(H, psi0, times)
+    pop_pair = (np.abs(psi_t) ** 2).reshape(N_T, k, k)
+    pop_single = pop_pair.sum(axis=2)            # marginale de l'atome 1
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), sharex=True)
+    axes[0].plot(times, pop_pair[:, ia, ia])
+    axes[0].set_title(r"Population de $|a,a\rangle$")
+    for j in range(k):
+        if pop_single[:, j].max() > 0.02:        # n'afficher que les états réellement peuplés
+            axes[1].plot(times, pop_single[:, j], label=labels[j])
+    axes[1].set_title("Population par état (un atome)")
+    axes[1].legend(fontsize=7)
+    for ax in axes:
+        ax.set_xlabel("t (ns)")
+        ax.set_ylabel("population")
+    plt.tight_layout()
+    plt.show()
