@@ -30,7 +30,14 @@ import pairinteraction.real as pi
 import os
 import pickle
 
-from dipole_interaction import selected_dipoles, pair_hamiltonian, evolve, resonance_table
+from dipole_interaction import (
+    selected_dipoles,
+    pair_hamiltonian,
+    pair_interaction_energy,
+    evolve,
+    resonance_table,
+    detuning_and_mat_element,
+)
 
 SPECIES = "Rb"          # Rb87 (SQDT, structure hyperfine négligée)
 ENERGY_UNIT = "GHz"      # unité utilisée pour les énergies (GHz, 1/cm, ...)
@@ -142,7 +149,7 @@ def compare_with(E_sel_to_compare, other_l_min, other_mj_min, selection_ml_min):
 
     print("\n --- Étape A : n dominant pour TOUS les états propres ---")
     df_n = classify_n_dominant(data)
-    print("Valeurs de n dominant trouvées :", sorted(df_n["n_dom"].unique()))
+    print("Valeurs de n dominant trouvées :", [int(x) for x in sorted(df_n["n_dom"].unique())])
 
     print(f"\n --- Étape B : (m_l, m_s) dominants + label mu, UNIQUEMENT pour N0 = {N0} ---")
     df_labeled = classify_ml_ms_and_mu(data, df_n, N0)
@@ -292,6 +299,13 @@ def find_state(df_sel, mu, ml, ms):
         raise ValueError(f"{len(idx)} état(s) pour (mu={mu}, m_l={ml}, m_s={ms})")
     return int(idx[0])
 
+def find_product_pair_state(df_sel, mu1, ml1, ms1, mu2, ml2, ms2):
+    """ Returns indice of product state | mu1, ml1, ms1 >x| mu2, ml2, ms2 > in basis formed by state of df_sel
+    """
+    k = len(df_sel["energy"])
+    i1 = find_state(df_sel, mu1, ml1, ms1)
+    i2 = find_state(df_sel, mu2, ml2, ms2)
+    return i1 * k + i2
 ########################
 #           DISPLAY
 ########################
@@ -405,18 +419,19 @@ def plot_tomography_matrix(
 # =====================================================================
 
 if __name__ == "__main__":
-    N0 = 53                  # n principal que l'on veut étudier (étape B)
-    DELTA_N = 1              # bornes en n de la base construite (étape A)
+    N0 = 54                  # n principal que l'on veut étudier (étape B)
+    DELTA_N = 3              # bornes en n de la base construite (étape A)
     N_MIN = N0 - DELTA_N               
-    N_MAX = N0 + DELTA_N     # -> doit englober N0 avec assez de marge pour
-                             #    capturer le STark quadratique
+    N_MAX = N0 + DELTA_N     
+
     L_MAX = N_MAX - 1
     L_MIN = N0 - 10
+    
     MJ_MIN = L_MIN - 1/2
     MJ_MAX = L_MAX + 1/2
                             
 
-    # État de référence |n, l=n-1, j=l+1/2, m_j=j>
+    # État de référence circulaire pour Energy reference
     l0 = N0 - 1
     j0 = l0 + 0.5
     ket_ref = pi.KetAtom("Rb", n=N0, l=l0, j=j0, m=j0)
@@ -424,12 +439,14 @@ if __name__ == "__main__":
 
     print(f"E_ref = |{N0}, {l0}, {j0}, {j0}> = {E_ref:.8f} {ENERGY_UNIT}")
 
-    angle_B_field_deg = 54.7
-    # angle_B_field_deg = 0.0
+    magic_angle_deg = 54.74
+    angle_B_F_field_deg = 0
+    angle_B_F_field_deg = magic_angle_deg
+    norm_F = 1.59 #V/cm
     norm_B = 14.0                    # Gauss
-    B_z = norm_B*np.cos(np.deg2rad(angle_B_field_deg))
-    B_x = norm_B*np.sin(np.deg2rad(angle_B_field_deg))
-    E_field = [0.0, 0.0, 2.06]       # V/cm
+    B_z = norm_B*np.cos(np.deg2rad(angle_B_F_field_deg))
+    B_x = norm_B*np.sin(np.deg2rad(angle_B_F_field_deg))
+    E_field = [0.0, 0.0, norm_F]       # V/cm
     B_field = [B_x, 0.0, B_z]       # gauss
 
     # --- diagonalisation ---
@@ -472,8 +489,8 @@ if __name__ == "__main__":
     # E_sel_Lmin6  = df_labeled_selection["energy"].to_numpy()
     # compare_with(E_sel_Lmin6, N0-25, N0-25-1/2)
 
-    # print(f"\n{len(df_labeled_selection)} état(s) sélectionné(s) pour la tomographie")
-    # plot_energy_map(df_labeled_selection, N0, ENERGY_UNIT, annotate=True)
+    print(f"\n{len(df_labeled_selection)} état(s) sélectionné(s) pour la tomographie")
+    plot_energy_map(df_labeled_selection, N0, ENERGY_UNIT, annotate=True)
     # THRESHOLD_TOMOGRAPHY = 5e-2
     # df_labeled_selection = df_labeled_selection.sort_values(["ml_dom", "mu", "ms_dom"]).reset_index(drop=True)
     # tomo_matrix_ls = build_tomography_matrix_ls(data, basis, df_labeled_selection, threshold=THRESHOLD_TOMOGRAPHY)
@@ -482,11 +499,12 @@ if __name__ == "__main__":
     ################################################
     #              INTERACTION
     ################################################
-    R_UM, THETA_DEG = 15.0, 0.0          # distance et angle (axe interatomique / z)
-    T_MAX_NS, N_T = 40000.0, 40000
+    R_UM, THETA_DEG = 15.7, angle_B_F_field_deg - magic_angle_deg          # distance et angle (axe interatomique / z)
+    T_MAX_uS, N_T = 40.0, 40000
 
     k = len(df_labeled_selection)
     print(f"{k} états sélectionnés ML_MIN >= N0 - {N0 - ML_MIN_SEL} -> dimension de paire {k*k}")
+    print(f"E={E_field} V/cm, B=[{', '.join(f'{b:.2f}' for b in B_field)}] G")
 
     labels = [f"mu={int(r.mu)}, m_l={r.ml_dom:g}, m_s={r.ms_dom:+g}" for _, r in df_labeled_selection.iterrows()]
 
@@ -503,8 +521,24 @@ if __name__ == "__main__":
     psi0[ia * k + ia] = 1.0
 
     print(resonance_table(df_labeled_selection, H, ia, labels))
+    print(rf"For atoms d = {R_UM}µm, angle = {THETA_DEG:.2f}°")
+    print(rf"Detuning, matrix element, real coupling and exchange freq between |1, 1> and |0,2> + |2, 0> :")
+    prod_pair_state_1 = find_product_pair_state(df_labeled_selection, mu1=-1, ml1=N0-2, ms1 = +1/2,
+                                           mu2=-1, ml2=N0-2, ms2 = +1/2) #|-1, -1>
+    prod_pair_state_2 = find_product_pair_state(df_labeled_selection, mu1=0, ml1=N0-1, ms1 = +1/2,
+                                           mu2=-2, ml2=N0-3, ms2 = +1/2) #|0, -2>
+    res = detuning_and_mat_element(H, prod_pair_state_1, prod_pair_state_2)
+    print(f"({', '.join(f'{x*1e3:.2f}' for x in res)}) kHz")
+    for product_pair_state in (prod_pair_state_1, prod_pair_state_2):
+        state_a, state_b = divmod(product_pair_state, k)
+        interaction_energy = pair_interaction_energy(dips, state_a, state_b, R_UM, THETA_DEG)
+        print(
+            f"Décalage d'interaction de |{labels[state_a]}; {labels[state_b]}> : "
+            f"{interaction_energy * 1e6:.2f} kHz"
+        )
 
-    times = np.linspace(0, T_MAX_NS, N_T)
+
+    times = np.linspace(0, T_MAX_uS, N_T)
     psi_t = evolve(H, psi0, times)
     pop_pair = (np.abs(psi_t) ** 2).reshape(N_T, k, k)
     pop_single = pop_pair.sum(axis=2)            # marginale de l'atome 1
@@ -518,7 +552,7 @@ if __name__ == "__main__":
     axes[1].set_title("Population par état (un atome)")
     axes[1].legend(fontsize=7)
     for ax in axes:
-        ax.set_xlabel("t (ns)")
+        ax.set_xlabel("t (us)")
         ax.set_ylabel("population")
     plt.tight_layout()
     plt.show()
