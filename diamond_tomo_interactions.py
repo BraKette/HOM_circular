@@ -102,26 +102,6 @@ def build_diagonalized_system(
 
 
 # =====================================================================
-# 3) CLEBSCH-GORDAN POUR l (x) 1/2  (forme fermée, addition d'un spin 1/2)
-# =====================================================================
-
-def cg2_l_half(l: float, j: float, mj: float, ms: float) -> float:
-    """Retourne |<l, mj-ms ; 1/2, ms | l, 1/2 ; j, mj>|^2.
-
-    Formule fermée standard pour le couplage d'un moment orbital l avec un
-    spin 1/2 (voir p.ex. Sakurai, "Modern Quantum Mechanics").
-    """
-    if abs(j - (l + 0.5)) < 1e-6:
-        num = (l + mj + 0.5) if ms > 0 else (l - mj + 0.5)
-    elif l >= 1 and abs(j - (l - 0.5)) < 1e-6:
-        num = (l - mj + 0.5) if ms > 0 else (l + mj + 0.5)
-    else:
-        return 0.0
-    val = num / (2 * l + 1)
-    return max(val, 0.0)  # garde-fou contre du bruit numérique négatif
-
-
-# =====================================================================
 # 4) DONNEES INTERMEDIAIRES REUTILISABLES ENTRE ETAPE A ET ETAPE B
 # =====================================================================
 
@@ -350,24 +330,6 @@ def plot_energy_map(df_labeled: pd.DataFrame, n0: int, energy_unit: str, annotat
     fig.tight_layout()
     plt.show()
 
-def cg_l_half(l: float, j: float, mj: float, ms: float) -> float:
-    """Retourne <l, mj-ms ; 1/2, ms | l, 1/2 ; j, mj> (coefficient signé,
-    convention Condon-Shortley), pour le couplage d'un l avec un spin 1/2.
-    """
-    if abs(j - (l + 0.5)) < 1e-6:
-        val = (l + mj + 0.5) / (2 * l + 1) if ms > 0 else (l - mj + 0.5) / (2 * l + 1)
-        return float(np.sqrt(max(val, 0.0)))
-    elif l >= 1 and abs(j - (l - 0.5)) < 1e-6:
-        val_minus = (l - mj + 0.5) / (2 * l + 1)  # ms > 0
-        val_plus = (l + mj + 0.5) / (2 * l + 1)   # ms < 0
-        if ms > 0:
-            return -float(np.sqrt(max(val_minus, 0.0)))
-        else:
-            return float(np.sqrt(max(val_plus, 0.0)))
-    else:
-        return 0.0
-
-
 def build_tomography_matrix_ls(data, basis, df_selection, threshold=1e-3):
     T, keys = build_decoupled_transform(data)
     cols = df_selection["state_index"].astype(int).to_numpy()
@@ -512,7 +474,7 @@ if __name__ == "__main__":
     for name, d in zip("xyz", dips):
         assert np.allclose(d, d.conj().T, atol=1e-8), f"d_{name} non hermitien : vérifier la convention de q"
 
-    H = pair_hamiltonian(df_labeled_selection, dips, R_UM, THETA_DEG)
+    H = pair_hamiltonian(df_labeled_selection, dips, R_UM, THETA_DEG, E_ref=E_ref)
     assert np.allclose(H, H.conj().T, atol=1e-8)
 
     # état initial |a,a>, a = (mu=-1, m_l=N0-2, m_s=+1/2)
@@ -542,13 +504,28 @@ if __name__ == "__main__":
     psi_t = evolve(H, psi0, times)
     pop_pair = (np.abs(psi_t) ** 2).reshape(N_T, k, k)
     pop_single = pop_pair.sum(axis=2)            # marginale de l'atome 1
+    t_mark_us = 1.0
+    pop_aa = pop_pair[:, ia, ia]
+    pop_aa_at_1us = np.interp(t_mark_us, times, pop_aa)
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), sharex=True)
-    axes[0].plot(times, pop_pair[:, ia, ia])
+    axes[0].plot(times, pop_aa)
+    axes[0].scatter([t_mark_us], [pop_aa_at_1us], color="red", zorder=3)
+    axes[0].annotate(
+        f"P(1 µs) = {pop_aa_at_1us:.4f}",
+        xy=(t_mark_us, pop_aa_at_1us),
+        xytext=(8, 8),
+        textcoords="offset points",
+        color="red",
+    )
     axes[0].set_title(r"Population de $|a,a\rangle$")
+    axes[0].axvline(t_mark_us, color="red", linestyle=":", linewidth=1)
+    linestyles = ['--', '-', ':']
+    count_styles = 0
     for j in range(k):
         if pop_single[:, j].max() > 0.02:        # n'afficher que les états réellement peuplés
-            axes[1].plot(times, pop_single[:, j], label=labels[j])
+            axes[1].plot(times, pop_single[:, j], label=labels[j],ls=linestyles[count_styles])
+            count_styles+=1
     axes[1].set_title("Population par état (un atome)")
     axes[1].legend(fontsize=7)
     for ax in axes:

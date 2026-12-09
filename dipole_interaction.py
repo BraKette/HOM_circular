@@ -22,13 +22,13 @@ def selected_dipoles(data, basis, df_sel):
 
 
 # ---------- 3) Hamiltonien de paire (GHz, dans la base produit |a>|b>, indice a*k+b) ----------
-def pair_hamiltonian(df_sel, dips, R_um, theta_deg, phi_deg=0.0):
+def pair_hamiltonian(df_sel, dips, R_um, theta_deg, E_ref, phi_deg=0.0):
     dx, dy, dz = dips
     th, ph = np.deg2rad(theta_deg), np.deg2rad(phi_deg)
     n = np.array([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
     dn = n[0] * dx + n[1] * dy + n[2] * dz
 
-    E = df_sel["energy"].to_numpy() - df_sel["energy"].mean()
+    E = df_sel["energy"].to_numpy() - E_ref
     k = len(E)
     I = np.eye(k)
 
@@ -90,7 +90,7 @@ def resonance_table(df_sel, H, i_a, labels, top=10):
 
 def detuning_and_mat_element(H, prod_state1, prod_state2):
 
-    detuning_MHz = 1e3 * (abs(H[prod_state2, prod_state2]) - np.abs(H[prod_state1, prod_state1]))
+    detuning_MHz = 1e3 * np.real(H[prod_state2, prod_state2] - H[prod_state1, prod_state1])
     mat_elem_MHz = 1e3 * abs(H[prod_state2, prod_state1]) # < prod_state1 | H | prod_state2 >
     
     coupling_MHz = np.sqrt(2)*mat_elem_MHz # < prod_state1 | H | prod_state2 + inverse_prod_state2 > / sqrt(2)

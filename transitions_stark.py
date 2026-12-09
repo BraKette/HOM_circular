@@ -4,7 +4,7 @@ import matplotlib.pyplot as plt
 import pairinteraction.real as pi
 import io
 from contextlib import redirect_stdout
-from stark_zeeman_map_rb87_v1 import (prepare_eigenstate_data, classify_n_dominant,
+from diamond_tomo_interactions import (prepare_eigenstate_data, classify_n_dominant,
                           classify_ml_ms_and_mu, find_state)
 
 SPECIES, UNIT = "Rb", "MHz"
