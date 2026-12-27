@@ -35,32 +35,42 @@ def pair_hamiltonian(df_sel, dips, R_um, theta_deg, E_ref, phi_deg=0.0):
     V = np.kron(dx, dx) + np.kron(dy, dy) + np.kron(dz, dz) - 3 * np.kron(dn, dn)
     pref = HARTREE_GHZ * (A0_UM / R_um) ** 3
     H0 = np.kron(np.diag(E), I) + np.kron(I, np.diag(E))
-    return H0 + pref * V
+    return H0 + pref * V, pref * V
 
+def construct_effective_spin_H(df_sel, i_11, i_02, i_20, H_pair, unit_to_kHz):
+    k = len(df_sel)
+    # vecteurs de base : |aa>, |S> = (|bc>+|cb>)/sqrt2, |A> = (|bc>-|cb>)/sqrt2
+    def basis_vec(*idx_coef):
+        v = np.zeros(k * k, dtype=complex)
+        for i, c in idx_coef:
+            v[i] = c
+        return v
 
-def pair_interaction_energy(dips, state_a, state_b, R_um, theta_deg, phi_deg=0.0):
-    """Décalage diagonal de |state_a>|state_b> dû à V_dd, en GHz."""
-    dx, dy, dz = dips
-    k = dx.shape[0]
-    if any(d.shape != (k, k) for d in dips):
-        raise ValueError("Les matrices dipolaires doivent être carrées et de même taille.")
-    if not 0 <= state_a < k or not 0 <= state_b < k:
-        raise IndexError(f"Les indices d'état doivent être compris entre 0 et {k - 1}.")
-    if not np.isfinite(R_um) or R_um <= 0:
-        raise ValueError("La distance R_um doit être un nombre fini strictement positif.")
+    v_aa = basis_vec((i_11, 1.0))
+    v_S  = basis_vec((i_02, 1/np.sqrt(2)), (i_20,  1/np.sqrt(2)))
+    v_A  = basis_vec((i_02, 1/np.sqrt(2)), (i_20, -1/np.sqrt(2)))
 
-    th, ph = np.deg2rad(theta_deg), np.deg2rad(phi_deg)
-    n = np.array([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
-    dn = n[0] * dx + n[1] * dy + n[2] * dz
-    expectation = (
-        dx[state_a, state_a] * dx[state_b, state_b]
-        + dy[state_a, state_a] * dy[state_b, state_b]
-        + dz[state_a, state_a] * dz[state_b, state_b]
-        - 3 * dn[state_a, state_a] * dn[state_b, state_b]
-    )
-    pref = HARTREE_GHZ * (A0_UM / R_um) ** 3
-    return float(np.real_if_close(pref * expectation))
+    # projection : H_sub = P^† H P
+    P = np.column_stack([v_aa, v_S])
+    H_sub = (P.conj().T @ H_pair @ P) * unit_to_kHz
 
+    # on retire l'énergie moyenne -> forme (1/2)[[-delta, Omega],[Omega*, delta]]
+    E_mean = np.trace(H_sub).real / 2
+    H_eff = H_sub - E_mean * np.eye(2)
+
+    delta = (H_sub[1, 1] - H_sub[0, 0]).real              # E_S - E_aa (inclut V_bc + <2,0|V_dd | 0,2> - V_aa)
+    Omega = 2 * H_sub[0, 1]                               # = 2 sqrt2 W
+    E_A   = (v_A.conj() @ H_pair @ v_A).real * unit_to_kHz     # état noir, pour info
+    coupling_A = (v_aa.conj() @ H_pair @ v_A) * unit_to_kHz    # doit être ~0
+
+    np.set_printoptions(precision=3, suppress=True)
+    print("Attention, pas vérifié :")
+    print("H_eff (kHz), base {|aa>, |S>} :")
+    print(H_eff)
+    print(f"delta = {delta:.3f} kHz | |Omega| = {abs(Omega):.3f} kHz | "
+        f"Omega_eff = sqrt(delta^2+|Omega|^2) = {np.hypot(delta, abs(Omega)):.3f} kHz")
+    print(f"<1,1|H|A> = {abs(coupling_A):.2e} kHz (état noir, doit être ≈ 0) ; "
+        f"E_A - E_S = {E_A - H_sub[1,1].real:.3f} kHz ")
 
 # ---------- 4) évolution temporelle ----------
 def evolve(H, psi0, times_us):
@@ -91,6 +101,7 @@ def resonance_table(df_sel, H, i_a, labels, top=10):
 def detuning_and_mat_element(H, prod_state1, prod_state2):
 
     detuning_MHz = 1e3 * np.real(H[prod_state2, prod_state2] - H[prod_state1, prod_state1])
+
     mat_elem_MHz = 1e3 * abs(H[prod_state2, prod_state1]) # < prod_state1 | H | prod_state2 >
     
     coupling_MHz = np.sqrt(2)*mat_elem_MHz # < prod_state1 | H | prod_state2 + inverse_prod_state2 > / sqrt(2)

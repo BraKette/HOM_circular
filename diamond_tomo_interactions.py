@@ -33,10 +33,10 @@ import pickle
 from dipole_interaction import (
     selected_dipoles,
     pair_hamiltonian,
-    pair_interaction_energy,
     evolve,
     resonance_table,
     detuning_and_mat_element,
+    construct_effective_spin_H,
 )
 
 SPECIES = "Rb"          # Rb87 (SQDT, structure hyperfine négligée)
@@ -401,9 +401,9 @@ if __name__ == "__main__":
 
     print(f"E_ref = |{N0}, {l0}, {j0}, {j0}> = {E_ref:.8f} {ENERGY_UNIT}")
 
-    magic_angle_deg = 54.74
-    angle_B_F_field_deg = 0
+    magic_angle_deg = 54.7356
     angle_B_F_field_deg = magic_angle_deg
+    # angle_B_F_field_deg = 0
     norm_F = 1.59 #V/cm
     norm_B = 14.0                    # Gauss
     B_z = norm_B*np.cos(np.deg2rad(angle_B_F_field_deg))
@@ -461,7 +461,7 @@ if __name__ == "__main__":
     ################################################
     #              INTERACTION
     ################################################
-    R_UM, THETA_DEG = 15.7, angle_B_F_field_deg - magic_angle_deg          # distance et angle (axe interatomique / z)
+    R_UM, THETA_DEG = 15.7, 0          # distance et angle (axe interatomique / z)
     T_MAX_uS, N_T = 40.0, 40000
 
     k = len(df_labeled_selection)
@@ -474,7 +474,7 @@ if __name__ == "__main__":
     for name, d in zip("xyz", dips):
         assert np.allclose(d, d.conj().T, atol=1e-8), f"d_{name} non hermitien : vérifier la convention de q"
 
-    H = pair_hamiltonian(df_labeled_selection, dips, R_UM, THETA_DEG, E_ref=E_ref)
+    H, V_dd = pair_hamiltonian(df_labeled_selection, dips, R_UM, THETA_DEG, E_ref=E_ref)
     assert np.allclose(H, H.conj().T, atol=1e-8)
 
     # état initial |a,a>, a = (mu=-1, m_l=N0-2, m_s=+1/2)
@@ -482,23 +482,39 @@ if __name__ == "__main__":
     psi0 = np.zeros(k * k, dtype=complex)
     psi0[ia * k + ia] = 1.0
 
-    print(resonance_table(df_labeled_selection, H, ia, labels))
-    print(rf"For atoms d = {R_UM}µm, angle = {THETA_DEG:.2f}°")
-    print(rf"Detuning, matrix element, real coupling and exchange freq between |1, 1> and |0,2> + |2, 0> :")
-    prod_pair_state_1 = find_product_pair_state(df_labeled_selection, mu1=-1, ml1=N0-2, ms1 = +1/2,
-                                           mu2=-1, ml2=N0-2, ms2 = +1/2) #|-1, -1>
-    prod_pair_state_2 = find_product_pair_state(df_labeled_selection, mu1=0, ml1=N0-1, ms1 = +1/2,
-                                           mu2=-2, ml2=N0-3, ms2 = +1/2) #|0, -2>
-    res = detuning_and_mat_element(H, prod_pair_state_1, prod_pair_state_2)
-    print(f"({', '.join(f'{x*1e3:.2f}' for x in res)}) kHz")
-    for product_pair_state in (prod_pair_state_1, prod_pair_state_2):
-        state_a, state_b = divmod(product_pair_state, k)
-        interaction_energy = pair_interaction_energy(dips, state_a, state_b, R_UM, THETA_DEG)
-        print(
-            f"Décalage d'interaction de |{labels[state_a]}; {labels[state_b]}> : "
-            f"{interaction_energy * 1e6:.2f} kHz"
-        )
+    # print(resonance_table(df_labeled_selection, H, ia, labels))
 
+    i_11 = find_product_pair_state(df_labeled_selection, mu1=-1, ml1=N0-2, ms1 = +1/2,
+                                           mu2=-1, ml2=N0-2, ms2 = +1/2) #index |-1, -1>
+    i_02 = find_product_pair_state(df_labeled_selection, mu1=0, ml1=N0-1, ms1 = +1/2,
+                                           mu2=-2, ml2=N0-3, ms2 = +1/2) #index |0, -2>
+    i_20 = find_product_pair_state(df_labeled_selection, mu1=-2, ml1=N0-3, ms1 = +1/2,
+                                           mu2=0, ml2=N0-1, ms2 = +1/2) #index |-2, 0>
+    
+    print(rf"For atoms d = {R_UM}µm, angle = {THETA_DEG:.2f}°")
+    print(rf"Detuning, matrix element, real coupling and exchange freq :")
+    res = detuning_and_mat_element(H, i_11, i_02) # in MHz
+    print(f"({', '.join(f'{x*1e3:.2f}' for x in res)}) kHz")
+
+
+    states_of_interest = {
+        "0": dict(mu=0,  ml=N0 - 1, ms=+0.5),
+        "1": dict(mu=-1, ml=N0 - 2, ms=+0.5),
+        "2": dict(mu=-2, ml=N0 - 3, ms=+0.5),
+    }
+    idx = {name: find_state(df_labeled_selection, **kw) for name, kw in states_of_interest.items()}
+
+    dx = np.real(np.diag(dips[0]))
+    dz = np.real(np.diag(dips[2]))
+    for name, i in idx.items():
+        print(f"{name}: {labels[i]:30s} d_x = {dx[i]:9.2f}  d_z = {dz[i]:9.2f}  (e a0)")
+
+    print(f"Interaction < 1, 1 |V_dd | 1, 1 > = {np.real(V_dd[i_11, i_11]) * 1e6} kHz")
+    print(f"Interaction < 0, 2 |V_dd | 0, 2 > = {np.real(V_dd[i_02, i_02]) * 1e6} kHz")
+    print(f"Interaction < 0, 2 |V_dd | 2, 0 > = {np.real(V_dd[i_02, i_20]) * 1e6} kHz")
+
+    construct_effective_spin_H(df_labeled_selection, i_11, i_02, i_20,
+                               H, 1e6)
 
     times = np.linspace(0, T_MAX_uS, N_T)
     psi_t = evolve(H, psi0, times)

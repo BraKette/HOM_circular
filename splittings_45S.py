@@ -22,7 +22,7 @@ from diamond_tomo_interactions import (prepare_eigenstate_data, classify_n_domin
 SPECIES, UNIT = "Rb", "MHz"
 
 # ---------------- paramètres ----------------
-EZ_VALUES = np.linspace(1.58, 1.63, 100)   # V/cm, E // z
+EZ_VALUES = np.linspace(1.58, 1.64, 130)   # V/cm, E // z
 B_FIELD = [0.0, 0.0, 14.0]                # G
 E_REF = 1.598      # V/cm : champ où l'on prend l'énergie de référence du 45S
 R_UM = 8.2         # distance interatomique (µm)
@@ -229,7 +229,7 @@ if __name__ == "__main__":
         name = fam["name"]
         # branche |53mu;45P> nue, vue depuis |54mu> : guide de la résonance de Förster
         ax.plot(EZ_VALUES, bare_p[name], ls=":", lw=1.5, color=col, zorder=2,
-                label=rf"$|53\mu;45P_{{3/2}}\rangle$ nu, {name}")
+                label=rf"$|53${name}$;45P_{{3/2}}\rangle$ (no interaction)")
 
         xs, ys, cs = [], [], []
         for iE, E in enumerate(EZ_VALUES):
@@ -239,10 +239,10 @@ if __name__ == "__main__":
         sc = ax.scatter(np.array(xs)[o], np.array(ys)[o], c=np.array(cs)[o],
                         cmap="viridis", norm=norm, s=30, marker=mk,
                         edgecolor=col, linewidths=0.6, zorder=3,
-                        label=f"$|54${name}, $45S\\rangle $, ")
-    ax.axvline(x=1.598, color='yellow', linestyle='--', linewidth=1.5)
+                        label=f"Pics $|54${name}, $45S\\rangle $")
+    ax.axvline(x=1.598, color='red', linestyle='--', linewidth=1.5)
     ax.axvline(x=1.613, color='fuchsia', linestyle='--', linewidth=1.5)
-    ax.axvline(x=1.615, color='red', linestyle='--', linewidth=1.5)
+    # ax.axvline(x=1.615, color='red', linestyle='--', linewidth=1.5)
 
     fig.colorbar(sc, ax=ax, pad=0.02).set_label(r"$|\langle 54\mu;45S|\psi\rangle|^2$")
     ax.set_xlabel("Champ électrique E (V/cm)")
@@ -256,8 +256,69 @@ if __name__ == "__main__":
     fig.savefig("excitation_45S.pdf", bbox_inches="tight")
     plt.show()
 
-    # Écarts mesurés (MHz) : lignes mu = 0, -1, -2 ; colonnes (pic -, pic +) :
+    # Écarts mesurés à F = 1.615 V/cm (MHz) : lignes mu = 0, -1, -2 ; colonnes (pic -, pic +) :
     LS_45S_bare = 0.0
     measured = [[-6.7 + LS_45S_bare, 2.75 + LS_45S_bare],
                 [-4.6 + LS_45S_bare, 3.8 + LS_45S_bare],
                 [-4.0 + LS_45S_bare, 3.0 + LS_45S_bare]]
+
+    # -------- résonance de Förster mu = -1 --------
+    names = [f["name"] for f in FAMILIES]
+    short = ["mu = 0", "mu = -1", "mu = -2"]
+
+    # 1) zéro du défaut de Förster de mu = -1 (interpolation linéaire)
+    d = bare_p[names[1]] - bare_s
+    cross = np.flatnonzero(np.diff(np.signbit(d)))
+    if cross.size == 0:
+        raise ValueError("Pas de résonance mu = -1 dans la plage EZ_VALUES.")
+    if cross.size > 1:
+        print(f"Attention : {cross.size} croisements, je prends le premier.")
+    i = cross[0]
+    E_res = EZ_VALUES[i] - d[i] * (EZ_VALUES[i + 1] - EZ_VALUES[i]) / (d[i + 1] - d[i])
+
+    # 2) recalcul exactement à ce champ
+    res_r, bare_s_r, bare_p_r = excitation_45S(FAMILIES, np.array([E_res]))
+
+    print(f"\n=== Résonance de Förster mu = -1 : E = {E_res:.3f} V/cm ===")
+    gaps = print_gaps(E_res, res_r, bare_s_r, Ez_values=[E_res])
+
+    # 3) splittings, défauts et couplage effectif
+    print(f"\n{'famille':<10}{'Pic |+>':>12}{'Pic |->':>12}{'delta nu':>12}"
+          f"{'delta fit':>12}{'C fit':>10}   (MHz)")
+    for k, name in enumerate(names):
+        dm, dp = gaps[k]
+        delta = bare_p_r[name][0] - bare_s_r[0]
+        print(f"{short[k]:<10}{dp:>12.3f}{dm:>12.3f}{delta:>12.3f}"
+              f"{dp + dm:>12.3f}{np.sqrt(-dm * dp):>10.3f}")
+
+
+    # 4) print latex pour copier-coller 
+    print(r"""
+    \begin{table}[ht]
+        \centering
+        \begin{tabular}{c|ccccc}
+            \hline
+            Famille & Pic $|+\rangle$ & Pic $|-\rangle$ & $\delta$ 
+            & $\delta_{\mathrm{3Level}}$ & $C_{\mathrm{3Level}}$ (MHz) \\
+            \hline
+    """)
+
+    for k, name in enumerate(names):
+        dm, dp = gaps[k]
+        delta = bare_p_r[name][0] - bare_s_r[0]
+
+        print(
+            f"        $\{short[k]}$ & "
+            f"{dp:.3f} & "
+            f"{dm:.3f} & "
+            f"{delta:.3f} & "
+            f"{dp + dm:.3f} & "
+            f"{np.sqrt(-dm * dp):.3f} \\\\"
+        )
+
+    print(r"""        \hline
+        \end{tabular}
+        \caption{Valeurs des splittings et des défaults Förster.}
+        \label{tab:resultats}
+    \end{table}
+    """)
